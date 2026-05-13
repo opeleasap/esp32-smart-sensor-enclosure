@@ -1,0 +1,206 @@
+import os
+
+import FreeCAD as App
+import Part
+from FreeCAD import Base
+
+
+# ESP32 Smart Sensor Enclosure - printable FreeCAD concept
+# Hardware target: ESP32 DevKit-style board, small sensor module, M2.5/M3 screws.
+# Set EXPORT_STL = True to export separate printable STL files into ../STL.
+
+DOC_NAME = "ESP32_Smart_Sensor_Enclosure"
+EXPORT_STL = True
+
+# Enclosure dimensions in mm
+CASE_LENGTH = 92
+CASE_WIDTH = 58
+CASE_HEIGHT = 28
+WALL = 2.2
+LID_THICKNESS = 3
+CORNER_RADIUS = 6
+
+# Board target dimensions. Measure your board and adjust these if needed.
+ESP32_LENGTH = 52
+ESP32_WIDTH = 29
+BOARD_CLEARANCE = 1.2
+STANDOFF_HEIGHT = 6
+STANDOFF_RADIUS = 3.2
+MOUNT_HOLE_RADIUS = 1.4  # M2.5-ish clearance
+
+# Openings
+USB_WIDTH = 13
+USB_HEIGHT = 8
+SENSOR_WINDOW_WIDTH = 18
+SENSOR_WINDOW_HEIGHT = 12
+LED_HOLE_RADIUS = 2
+RESET_HOLE_RADIUS = 2.2
+VENT_SLOT_WIDTH = 2.2
+VENT_SLOT_LENGTH = 24
+
+
+def vec(point):
+    return Base.Vector(point[0], point[1], point[2])
+
+
+def new_doc():
+    old = App.ActiveDocument
+    if old and old.Name == DOC_NAME:
+        App.closeDocument(old.Name)
+    return App.newDocument(DOC_NAME)
+
+
+def add_shape(doc, name, shape, color, printable=True):
+    obj = doc.addObject("Part::Feature", name)
+    obj.Shape = shape
+    obj.ViewObject.ShapeColor = color
+    obj.addProperty("App::PropertyBool", "PrintablePart", "Export", "Export this generated part as STL")
+    obj.PrintablePart = printable
+    return obj
+
+
+def box(size, center):
+    sx, sy, sz = size
+    shape = Part.makeBox(sx, sy, sz)
+    shape.translate(Base.Vector(-sx / 2, -sy / 2, -sz / 2))
+    shape.translate(vec(center))
+    return shape
+
+
+def cyl(radius, height, center, axis=(0, 0, 1)):
+    return Part.makeCylinder(radius, height, vec(center), vec(axis))
+
+
+def rounded_box(size, center, radius):
+    sx, sy, sz = size
+    core_x = box((sx - 2 * radius, sy, sz), center)
+    core_y = box((sx, sy - 2 * radius, sz), center)
+    shape = core_x.fuse(core_y)
+
+    for x in (-sx / 2 + radius, sx / 2 - radius):
+        for y in (-sy / 2 + radius, sy / 2 - radius):
+            shape = shape.fuse(cyl(radius, sz, (center[0] + x, center[1] + y, center[2] - sz / 2), (0, 0, 1)))
+    return shape
+
+
+def screw_boss(center, height, outer_radius, hole_radius):
+    boss = cyl(outer_radius, height, center, (0, 0, 1))
+    hole = cyl(hole_radius, height + 2, (center[0], center[1], center[2] - 1), (0, 0, 1))
+    return boss.cut(hole)
+
+
+def add_case_base(doc):
+    outer = rounded_box((CASE_LENGTH, CASE_WIDTH, CASE_HEIGHT), (0, 0, CASE_HEIGHT / 2), CORNER_RADIUS)
+    inner = rounded_box(
+        (CASE_LENGTH - 2 * WALL, CASE_WIDTH - 2 * WALL, CASE_HEIGHT - WALL),
+        (0, 0, CASE_HEIGHT / 2 + WALL),
+        max(1, CORNER_RADIUS - WALL),
+    )
+    case = outer.cut(inner)
+
+    # USB opening on the left wall.
+    usb_cut = box((WALL + 2, USB_WIDTH, USB_HEIGHT), (-CASE_LENGTH / 2, 0, 12))
+    case = case.cut(usb_cut)
+
+    # Sensor window on the front wall.
+    sensor_cut = box((SENSOR_WINDOW_WIDTH, WALL + 2, SENSOR_WINDOW_HEIGHT), (18, -CASE_WIDTH / 2, 17))
+    case = case.cut(sensor_cut)
+
+    # Ventilation slots on both side walls.
+    for side_y in (-CASE_WIDTH / 2, CASE_WIDTH / 2):
+        for x in (-24, -12, 0, 12, 24):
+            vent = box((VENT_SLOT_WIDTH, WALL + 2, VENT_SLOT_LENGTH), (x, side_y, 16))
+            case = case.cut(vent)
+
+    # Board standoffs.
+    board_x = -8
+    board_y = 0
+    mount_points = [
+        (board_x - ESP32_LENGTH / 2 + 5, board_y - ESP32_WIDTH / 2 + 4, WALL),
+        (board_x + ESP32_LENGTH / 2 - 5, board_y - ESP32_WIDTH / 2 + 4, WALL),
+        (board_x - ESP32_LENGTH / 2 + 5, board_y + ESP32_WIDTH / 2 - 4, WALL),
+        (board_x + ESP32_LENGTH / 2 - 5, board_y + ESP32_WIDTH / 2 - 4, WALL),
+    ]
+    for point in mount_points:
+        case = case.fuse(screw_boss(point, STANDOFF_HEIGHT, STANDOFF_RADIUS, MOUNT_HOLE_RADIUS))
+
+    # Lid screw posts in the corners.
+    lid_points = [
+        (-CASE_LENGTH / 2 + 10, -CASE_WIDTH / 2 + 10, WALL),
+        (CASE_LENGTH / 2 - 10, -CASE_WIDTH / 2 + 10, WALL),
+        (-CASE_LENGTH / 2 + 10, CASE_WIDTH / 2 - 10, WALL),
+        (CASE_LENGTH / 2 - 10, CASE_WIDTH / 2 - 10, WALL),
+    ]
+    for point in lid_points:
+        case = case.fuse(screw_boss(point, CASE_HEIGHT - 4, 4.2, 1.6))
+
+    add_shape(doc, "01_print_case_base_usb_sensor_vents", case, (0.18, 0.22, 0.26))
+
+
+def add_lid(doc):
+    lid = rounded_box((CASE_LENGTH, CASE_WIDTH, LID_THICKNESS), (0, 0, CASE_HEIGHT + LID_THICKNESS / 2 + 0.8), CORNER_RADIUS)
+
+    # Inner locating lip.
+    lip_outer = rounded_box((CASE_LENGTH - 2 * WALL - 0.4, CASE_WIDTH - 2 * WALL - 0.4, 4), (0, 0, CASE_HEIGHT - 1), max(1, CORNER_RADIUS - WALL))
+    lip_inner = rounded_box((CASE_LENGTH - 4 * WALL, CASE_WIDTH - 4 * WALL, 6), (0, 0, CASE_HEIGHT - 2), max(1, CORNER_RADIUS - 2 * WALL))
+    lid = lid.fuse(lip_outer.cut(lip_inner))
+
+    # Screw holes through the lid.
+    for x in (-CASE_LENGTH / 2 + 10, CASE_LENGTH / 2 - 10):
+        for y in (-CASE_WIDTH / 2 + 10, CASE_WIDTH / 2 - 10):
+            lid = lid.cut(cyl(1.7, LID_THICKNESS + 8, (x, y, CASE_HEIGHT - 2), (0, 0, 1)))
+            lid = lid.cut(cyl(3.4, 1.4, (x, y, CASE_HEIGHT + LID_THICKNESS - 0.2), (0, 0, 1)))
+
+    # LED and reset access.
+    lid = lid.cut(cyl(LED_HOLE_RADIUS, LID_THICKNESS + 2, (18, 10, CASE_HEIGHT), (0, 0, 1)))
+    lid = lid.cut(cyl(RESET_HOLE_RADIUS, LID_THICKNESS + 2, (18, -10, CASE_HEIGHT), (0, 0, 1)))
+
+    add_shape(doc, "02_print_lid_led_reset_screw_holes", lid, (0.05, 0.42, 0.78))
+
+
+def add_wall_mount(doc):
+    bracket = rounded_box((76, 14, 5), (0, CASE_WIDTH / 2 + 12, 8), 4)
+    for x in (-26, 26):
+        bracket = bracket.cut(cyl(2.2, 7, (x, CASE_WIDTH / 2 + 12, 5), (0, 0, 1)))
+        bracket = bracket.cut(cyl(4.0, 2, (x, CASE_WIDTH / 2 + 12, 10), (0, 0, 1)))
+    add_shape(doc, "03_print_wall_mount_bracket", bracket, (0.72, 0.74, 0.72))
+
+
+def add_visual_electronics(doc):
+    board = box((ESP32_LENGTH, ESP32_WIDTH, 1.6), (-8, 0, WALL + STANDOFF_HEIGHT + 0.8))
+    add_shape(doc, "visual_esp32_board_not_printed", board, (0.02, 0.42, 0.22), printable=False)
+    add_shape(doc, "visual_usb_port_not_printed", box((8, 10, 4), (-CASE_LENGTH / 2 + 5, 0, 12)), (0.75, 0.75, 0.72), printable=False)
+    add_shape(doc, "visual_sensor_module_not_printed", box((18, 2, 12), (18, -CASE_WIDTH / 2 + 3, 17)), (0.95, 0.62, 0.14), printable=False)
+
+
+def export_printable_stls(doc):
+    try:
+        macro_dir = os.path.dirname(os.path.abspath(__file__))
+    except Exception:
+        macro_dir = os.getcwd()
+    folder = os.path.abspath(os.path.join(macro_dir, "..", "STL"))
+    if not os.path.isdir(folder):
+        os.makedirs(folder)
+    for obj in doc.Objects:
+        if hasattr(obj, "PrintablePart") and obj.PrintablePart:
+            obj.Shape.exportStl(os.path.join(folder, obj.Name + ".stl"))
+
+
+doc = new_doc()
+add_case_base(doc)
+add_lid(doc)
+add_wall_mount(doc)
+add_visual_electronics(doc)
+doc.recompute()
+
+if EXPORT_STL:
+    export_printable_stls(doc)
+
+try:
+    import FreeCADGui as Gui
+
+    Gui.ActiveDocument.ActiveView.viewAxometric()
+    Gui.SendMsgToActiveView("ViewFit")
+except Exception:
+    pass
+
